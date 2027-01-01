@@ -1,0 +1,93 @@
+# CI for receipt-rail — the gates the gem promises, enforced by the repo.
+#
+# Before this file the repo had NO Actions at all:
+#   gh api repos/SuperInstance/receipt-rail/contents/.github/workflows -> 404 Not Found
+# so every push to receipt-rail ran ZERO checks. receipt-rail is the operator
+# CLI that regenerates fleet trust verdicts, lane ledgers and static verdict
+# pages from quilt-cell/v1 tapes — Ruby only, offline. It exists for readers
+# with Ruby but no Rust or Python toolchain: an UNO Q operator, a marine
+# reviewer's laptop. The refusals it carries (exit-code discipline 0/1/2, no
+# invention on unknown schemas, a self-receipt that re-derives the pinned KAT
+# canaries) were protected by nothing but memory.
+#
+# House shape (the house RubyGems chain — do not invent a new one):
+#   gem build -> gem install into a SCRATCH GEM_HOME -> run the suite
+#   FROM THE INSTALLED COPY, never from the working tree.
+#
+# Rules this file obeys:
+#   * NO third-party actions. The only action referenced here is
+#     actions/checkout@v7; it is a first-party action whose major tag was
+#     verified to resolve AND to have a published release (gh api
+#     repos/actions/<action>/git/ref/tags/<major> and
+#     gh api repos/actions/<action>/releases/latest): checkout v7 -> v7.0.1
+#     (2026-07-20). The v4 pins the older sibling repos still carry are
+#     deprecated (Node 20); the runners now force them onto Node 24.
+#   * NO ruby/setup-ruby (it is third-party) and NO version matrix. The
+#     ubuntu-24.04 runner ships a Ruby that satisfies the gemspec's own
+#     required_ruby_version (>= 3.0). A matrix needs a third-party action, so
+#     the wish for one is recorded in the PR body instead of being faked here.
+#   * The suite runs FROM THE INSTALLED COPY, not from the working tree: the
+#     gem is built, installed into a scratch GEM_HOME, the suite and its
+#     fixtures are copied into the installed gem directory, and the tests run
+#     with the working tree on no load path at all. The step PRINTS the
+#     loaded gem path, so which copy is under test is a fact, not a claim.
+#     This matters more here than anywhere else in the gem family: receipt-rail
+#     `require`s the fleet-tape GEM, and the point is that it works against an
+#     INSTALLED fleet-tape, not against a sibling checkout.
+#   * minitest — the gemspec's own declared development dependency — is
+#     installed into the scratch GEM_HOME: a scratch home hides the runner's
+#     system gems, and without it the suite dies on
+#     `cannot load such file -- minitest/autorun` before a single assertion.
+#   * The runtime dependency fleet-tape (~> 0.1) is installed from
+#     rubygems.org into the same scratch home, because that is where a
+#     consumer gets it from. The published fleet-tape 0.1.1 satisfies it.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gem:
+    name: build, install, test from the installed copy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: the ruby the runner ships (recorded, not pinned)
+        run: |
+          ruby --version
+          gem --version
+      - name: build the gem
+        run: gem build receipt-rail.gemspec --output "$RUNNER_TEMP/receipt-rail.gem"
+      - name: install into a SCRATCH GEM_HOME
+        run: |
+          export GEM_HOME="$RUNNER_TEMP/gem_home"
+          export GEM_PATH="$GEM_HOME"
+          export PATH="$GEM_HOME/bin:$PATH"
+          echo "GEM_HOME=$GEM_HOME" >> "$GITHUB_ENV"
+          echo "GEM_PATH=$GEM_PATH" >> "$GITHUB_ENV"
+          echo "PATH=$PATH" >> "$GITHUB_ENV"
+          gem install --no-document minitest -v '~> 5.0'
+          gem install --no-document fleet-tape -v '~> 0.1'
+          gem install --no-document --local "$RUNNER_TEMP/receipt-rail.gem"
+      - name: the suite runs FROM THE INSTALLED COPY
+        run: |
+          GEMDIR=$(ruby -e "print Gem::Specification.find_by_name('receipt-rail').gem_dir")
+          echo "installed at: $GEMDIR"
+          echo "the library under test is loaded from:"
+          ruby -e "require 'receipt_rail'; puts Gem.loaded_specs['receipt-rail'].full_gem_path"
+          echo "the dependency under test is loaded from:"
+          ruby -e "require 'fleet_tape'; puts Gem.loaded_specs['fleet-tape'].full_gem_path"
+          cp -R test "$GEMDIR"/
+          cd "$GEMDIR"
+          for f in test/*_test.rb test/test_*.rb; do
+            [ -e "$f" ] || continue
+            case "$f" in *test_helper.rb) continue ;; esac
+            echo "[run] $f"
+            ruby -Ilib -Itest "$f"
+          done
